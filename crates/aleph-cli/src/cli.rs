@@ -1899,6 +1899,19 @@ Examples:
   aleph instance ssh <vm-hash> -- uptime")]
     Ssh(InstanceSshArgs),
     /// Start (allocate) a VM instance on the CRN
+    #[command(long_about = "\
+Start (allocate) a VM instance on a CRN.
+
+If the CRN does not already hold the instance, it downloads the rootfs image
+first; that can take several minutes. The command reports the stage it can
+observe on stderr while it waits, and keeps polling if the CRN's reverse proxy
+times out with a 504 (the host continues the download).
+
+Pass --wait to additionally poll until the VM is reachable and print its
+connectivity and an SSH hint.
+
+Example:
+  aleph instance start a41fb91c3e68 --crn https://crn.example.io/ --wait")]
     Start(CrnStartArgs),
     /// Stop a running VM instance
     Stop(CrnArgs),

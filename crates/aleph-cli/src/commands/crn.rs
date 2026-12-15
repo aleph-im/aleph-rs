@@ -1,9 +1,12 @@
 use aleph_sdk::crn::CrnClient;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use url::Url;
 
 use crate::cli::{CrnArgs, CrnStartArgs, InstanceReinstallArgs, SigningArgs};
+use crate::commands::instance_start_progress::{
+    START_PROGRESS_POLL_INTERVAL, START_RECOVERY_TIMEOUT, StartProgress, start_with_progress,
+};
 use crate::commands::instance_target::{VmKind, resolve_target, resolve_target_for};
 use crate::common::{confirm_action, resolve_account};
 
@@ -15,7 +18,30 @@ fn build_client(crn_url: &Url, signing: &SigningArgs) -> Result<CrnClient> {
 pub async fn handle_start(scheduler_url: Url, json: bool, args: CrnStartArgs) -> Result<()> {
     let (vm_id, crn_url) = resolve_target(&scheduler_url, &args.vm_id, args.crn.as_deref()).await?;
     let client = build_client(&crn_url, &args.signing)?;
-    let response = client.start_instance(&vm_id).await?;
+
+    // A long rootfs download can outlive the CRN proxy's response timeout.
+    // Poll the execution list in parallel so the user sees the stage instead
+    // of a silent wait, and keep polling if the proxy gives up with a 504.
+    let progress_http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("building the progress HTTP client")?;
+    if !json {
+        eprintln!("Starting instance {vm_id} on {crn_url}...");
+    }
+    let mut progress = StartProgress::new(!json);
+    let response = start_with_progress(
+        &client,
+        &progress_http,
+        &crn_url,
+        &vm_id,
+        &mut progress,
+        START_PROGRESS_POLL_INTERVAL,
+        START_RECOVERY_TIMEOUT,
+    )
+    .await;
+    progress.finish();
+    let response = response?;
 
     if json {
         println!(
