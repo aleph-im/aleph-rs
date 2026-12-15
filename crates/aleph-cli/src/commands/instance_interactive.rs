@@ -433,8 +433,14 @@ fn format_crn_table(entries: &[&CrnListEntry]) -> String {
         let version = e.version.clone().unwrap_or_else(|| "-".into());
         let (ram, disk) = match &e.system_usage {
             Some(u) => (
-                format!("{} MiB", u.mem.available_kb / 1024),
-                format!("{} MiB", u.disk.available_kb / 1024),
+                u.mem
+                    .as_ref()
+                    .map(|mem| format!("{} MiB", mem.available_kb / 1024))
+                    .unwrap_or_else(|| "-".into()),
+                u.disk
+                    .as_ref()
+                    .map(|disk| format!("{} MiB", disk.available_kb / 1024))
+                    .unwrap_or_else(|| "-".into()),
             ),
             None => ("-".into(), "-".into()),
         };
