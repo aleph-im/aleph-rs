@@ -334,7 +334,7 @@ async fn prompt_gpu(
 
 fn spawn_crn_list_fetch() -> JoinHandle<Result<CrnListResponse, String>> {
     tokio::spawn(async move {
-        crate::commands::instance::fetch_crn_list()
+        crate::commands::instance::fetch_crn_list(None)
             .await
             .map_err(|e| e.to_string())
     })
@@ -433,8 +433,14 @@ fn format_crn_table(entries: &[&CrnListEntry]) -> String {
         let version = e.version.clone().unwrap_or_else(|| "-".into());
         let (ram, disk) = match &e.system_usage {
             Some(u) => (
-                format!("{} MiB", u.mem.available_kb / 1024),
-                format!("{} MiB", u.disk.available_kb / 1024),
+                u.mem
+                    .as_ref()
+                    .map(|mem| format!("{} MiB", mem.available_kb / 1024))
+                    .unwrap_or_else(|| "-".into()),
+                u.disk
+                    .as_ref()
+                    .map(|disk| format!("{} MiB", disk.available_kb / 1024))
+                    .unwrap_or_else(|| "-".into()),
             ),
             None => ("-".into(), "-".into()),
         };

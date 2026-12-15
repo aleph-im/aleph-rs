@@ -7,9 +7,73 @@
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 
-/// Deserialize a bool field that may be `null` in JSON (treat `null` as `false`).
+/// Deserialize a bool field that may be `null` or carry an unexpected type in
+/// JSON (treat anything that is not `true` as `false`).
 fn deserialize_bool_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(matches!(value, Some(serde_json::Value::Bool(true))))
+}
+
+/// Deserialize an optional string field, treating `null` and unexpected types
+/// as absent. The aggregator scrapes arbitrary CRNs, and some emit objects or
+/// other shapes for fields that are normally strings.
+fn deserialize_string_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.and_then(|v| v.as_str().map(str::to_string)))
+}
+
+/// Deserialize an optional numeric field, treating non-numbers as absent.
+fn deserialize_f64_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number.as_f64(),
+        _ => None,
+    })
+}
+
+/// Deserialize an optional value, turning any shape mismatch into `None`.
+fn deserialize_option_lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d).ok().flatten())
+}
+
+/// Deserialize `ipv6_check` as a string-to-bool map. A malformed payload (for
+/// example a CRN returning its own task status under this key) becomes `None`,
+/// so it cannot satisfy the IPv6 requirement.
+fn deserialize_ipv6_check<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<HashMap<String, bool>>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    let Some(serde_json::Value::Object(map)) = value else {
+        return Ok(None);
+    };
+    let mut checks = HashMap::with_capacity(map.len());
+    for (key, value) in map {
+        match value {
+            serde_json::Value::Bool(flag) => {
+                checks.insert(key, flag);
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(checks))
+}
+
+/// Deserialize the GPU list, skipping entries that do not match the expected
+/// shape and treating a non-array value as absent.
+fn deserialize_gpus_lenient<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Gpu>>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let gpus = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<Gpu>(item).ok())
+        .collect();
+    Ok(Some(gpus))
 }
 
 /// Top-level response from `crns.json`.
@@ -25,11 +89,11 @@ pub struct CrnListEntry {
     pub hash: String,
     pub name: String,
     pub address: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     pub score: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub version: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub payment_receiver_address: Option<String>,
     #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub gpu_support: bool,
@@ -37,23 +101,28 @@ pub struct CrnListEntry {
     pub confidential_support: bool,
     #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub qemu_support: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ipv6_check")]
     pub ipv6_check: Option<HashMap<String, bool>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_option_lenient")]
     pub system_usage: Option<SystemUsage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_gpus_lenient")]
     pub compatible_available_gpus: Option<Vec<Gpu>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub terms_and_conditions: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+/// Per-CRN resource usage. Each metric is optional: a partial or malformed
+/// `system_usage` payload must not fail parsing of the whole CRN list.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SystemUsage {
-    pub cpu: CpuInfo,
-    pub mem: MemoryInfo,
-    pub disk: DiskInfo,
+    #[serde(default, deserialize_with = "deserialize_option_lenient")]
+    pub cpu: Option<CpuInfo>,
+    #[serde(default, deserialize_with = "deserialize_option_lenient")]
+    pub mem: Option<MemoryInfo>,
+    #[serde(default, deserialize_with = "deserialize_option_lenient")]
+    pub disk: Option<DiskInfo>,
 }
 
 /// The aggregator's `cpu` payload also includes `load_average`, `core_frequencies`,
@@ -166,17 +235,19 @@ fn matches_filter(entry: &CrnListEntry, f: &CrnFilter) -> bool {
             return false;
         };
         if let Some(v) = f.min_vcpus
-            && u.cpu.count < v
+            && u.cpu.as_ref().is_none_or(|cpu| cpu.count < v)
         {
             return false;
         }
         if let Some(m) = f.min_memory_mib
-            && u.mem.available_kb / 1024 < m
+            && u.mem.as_ref().is_none_or(|mem| mem.available_kb / 1024 < m)
         {
             return false;
         }
         if let Some(d) = f.min_disk_mib
-            && u.disk.available_kb / 1024 < d
+            && u.disk
+                .as_ref()
+                .is_none_or(|disk| disk.available_kb / 1024 < d)
         {
             return false;
         }
@@ -196,20 +267,34 @@ pub enum CrnListError {
     Parse(#[from] serde_json::Error),
 }
 
+/// Build the aggregator URL with the server-side filters applied.
+fn crn_list_url(url: &url::Url, only_active: bool, crn: Option<&str>) -> url::Url {
+    let mut url = url.clone();
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair(
+            "filter_inactive",
+            if only_active { "true" } else { "false" },
+        );
+        if let Some(crn) = crn {
+            query.append_pair("crn", crn);
+        }
+    }
+    url
+}
+
 /// Fetch and parse the CRN list from `url`.
 ///
 /// If `only_active` is true, inactive CRNs are filtered out by the server
-/// (adds `?filter_inactive=true`).
+/// (adds `?filter_inactive=true`). If `crn` is set, the server returns only
+/// that node (`?crn=<hash>`), keeping the rest of the feed out of the parse.
 pub async fn fetch_crns_list(
     http: &reqwest::Client,
     url: &url::Url,
     only_active: bool,
+    crn: Option<&str>,
 ) -> Result<CrnListResponse, CrnListError> {
-    let mut url = url.clone();
-    url.query_pairs_mut().append_pair(
-        "filter_inactive",
-        if only_active { "true" } else { "false" },
-    );
+    let url = crn_list_url(url, only_active, crn);
     let bytes = http
         .get(url)
         .send()
@@ -238,9 +323,9 @@ mod tests {
         assert!(alpha.qemu_support);
         assert!(!alpha.gpu_support);
         let usage = alpha.system_usage.as_ref().unwrap();
-        assert_eq!(usage.cpu.count, 16);
-        assert_eq!(usage.mem.available_kb, 33_554_432);
-        assert_eq!(usage.disk.available_kb, 524_288_000);
+        assert_eq!(usage.cpu.as_ref().unwrap().count, 16);
+        assert_eq!(usage.mem.as_ref().unwrap().available_kb, 33_554_432);
+        assert_eq!(usage.disk.as_ref().unwrap().available_kb, 524_288_000);
 
         let delta = &parsed.crns[3];
         assert!(delta.gpu_support);
@@ -250,6 +335,110 @@ mod tests {
 
         let epsilon = &parsed.crns[4];
         assert!(epsilon.system_usage.is_none());
+    }
+
+    /// Shapes observed in the live aggregator feed: a partial or unrelated
+    /// `system_usage` object, non-bool `ipv6_check` values, and wrong-typed
+    /// optional fields (the feed carries test/spoofed CRN entries).
+    fn malformed_feed() -> CrnListResponse {
+        let json = serde_json::json!({
+            "crns": [
+                {
+                    "hash": "1111000000000000000000000000000000000000000000000000000000000001",
+                    "name": "missing-cpu",
+                    "address": "https://a.example",
+                    "gpu_support": {},
+                    "version": {},
+                    "payment_receiver_address": {},
+                    "ipv6_check": { "host": "ok", "vm": "yes" },
+                    "system_usage": { "mem": { "available_kB": 1024 } },
+                    "compatible_available_gpus": {},
+                    "terms_and_conditions": {}
+                },
+                {
+                    "hash": "2222000000000000000000000000000000000000000000000000000000000002",
+                    "name": "wrong-keys",
+                    "address": "https://b.example",
+                    "system_usage": {
+                        "cpu": { "count": 8 },
+                        "disk": { "total_kbytes": 100000000, "used_kbytes": 1000000 },
+                        "memory": { "total_kbytes": 32000000, "used_kbytes": 1000000 }
+                    }
+                },
+                {
+                    "hash": "3333000000000000000000000000000000000000000000000000000000000003",
+                    "name": "config-in-usage",
+                    "address": "https://c.example",
+                    "system_usage": { "version": "9.9.9", "payment": {} },
+                    "ipv6_check": { "host": true, "vm": false }
+                }
+            ]
+        });
+        serde_json::from_value(json).expect("malformed optional fields must not fail parsing")
+    }
+
+    #[test]
+    fn parses_entries_with_malformed_optional_fields() {
+        let parsed = malformed_feed();
+        assert_eq!(parsed.crns.len(), 3);
+
+        let missing_cpu = &parsed.crns[0];
+        assert!(!missing_cpu.gpu_support);
+        assert_eq!(missing_cpu.version, None);
+        assert_eq!(missing_cpu.payment_receiver_address, None);
+        assert_eq!(missing_cpu.terms_and_conditions, None);
+        assert_eq!(missing_cpu.ipv6_check, None);
+        assert!(missing_cpu.compatible_available_gpus.is_none());
+        let usage = missing_cpu.system_usage.as_ref().unwrap();
+        assert!(usage.cpu.is_none());
+        assert_eq!(usage.mem.as_ref().unwrap().available_kb, 1024);
+        assert!(usage.disk.is_none());
+
+        let wrong_keys = &parsed.crns[1];
+        let usage = wrong_keys.system_usage.as_ref().unwrap();
+        assert_eq!(usage.cpu.as_ref().unwrap().count, 8);
+        assert!(usage.mem.is_none(), "`memory` is not the `mem` field");
+        assert!(
+            usage.disk.is_none(),
+            "`total_kbytes`/`used_kbytes` is not `available_kB`"
+        );
+
+        let config = &parsed.crns[2];
+        let usage = config.system_usage.as_ref().unwrap();
+        assert!(usage.cpu.is_none());
+        assert!(usage.mem.is_none());
+        assert!(usage.disk.is_none());
+        assert_eq!(config.ipv6_check.as_ref().unwrap().get("host"), Some(&true));
+        assert_eq!(config.ipv6_check.as_ref().unwrap().get("vm"), Some(&false));
+    }
+
+    #[test]
+    fn resource_filters_drop_entries_missing_the_needed_metric() {
+        let response = malformed_feed();
+
+        let vcpus = response.filter(&CrnFilter {
+            min_vcpus: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(
+            vcpus.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["wrong-keys"]
+        );
+
+        let memory = response.filter(&CrnFilter {
+            min_memory_mib: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(
+            memory.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["missing-cpu"]
+        );
+
+        let disk = response.filter(&CrnFilter {
+            min_disk_mib: Some(1),
+            ..Default::default()
+        });
+        assert!(disk.is_empty());
     }
 
     #[test]
@@ -354,12 +543,50 @@ mod tests {
         assert_eq!(names, ["alpha", "delta-gpu"]);
     }
 
+    #[test]
+    fn crn_list_url_adds_filters() {
+        let base: url::Url = "https://crns-list.aleph.sh/crns.json".parse().unwrap();
+        let all = crn_list_url(&base, true, None);
+        assert_eq!(all.query(), Some("filter_inactive=true"));
+
+        let one = crn_list_url(&base, true, Some("abc"));
+        assert_eq!(one.query(), Some("filter_inactive=true&crn=abc"));
+
+        let inactive = crn_list_url(&base, false, None);
+        assert_eq!(inactive.query(), Some("filter_inactive=false"));
+    }
+
+    #[tokio::test]
+    async fn fetch_crns_list_passes_crn_filter() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/crns.json"))
+            .and(query_param("filter_inactive", "true"))
+            .and(query_param("crn", "abc"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "crns": [] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let url = url::Url::parse(&format!("{}/crns.json", server.uri())).unwrap();
+        let list = fetch_crns_list(&reqwest::Client::new(), &url, true, Some("abc"))
+            .await
+            .unwrap();
+        assert!(list.crns.is_empty());
+        server.verify().await;
+    }
+
     #[tokio::test]
     #[ignore = "hits the live CRN list aggregator"]
     async fn fetch_live_crns_list() {
         let http = reqwest::Client::new();
         let url = DEFAULT_CRN_LIST_URL.parse().unwrap();
-        let list = fetch_crns_list(&http, &url, true).await.unwrap();
+        let list = fetch_crns_list(&http, &url, true, None).await.unwrap();
         assert!(!list.crns.is_empty(), "aggregator returned no CRNs");
     }
 }
