@@ -153,9 +153,9 @@ pub struct ExecutionInfo {
 
 /// Subset of the `/v2/about/executions/list` response shape on a CRN.
 ///
-/// Only the fields actually consumed by `aleph instance port-forward list`
-/// are modeled. Unknown fields on the wire are silently ignored so CRN
-/// response shape evolution does not break us.
+/// Only the fields actually consumed by the CLI are modeled. Unknown fields
+/// on the wire are silently ignored so CRN response shape evolution does not
+/// break us.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ActiveVmList(pub HashMap<ItemHash, ActiveVm>);
 
@@ -163,6 +163,41 @@ pub struct ActiveVmList(pub HashMap<ItemHash, ActiveVm>);
 pub struct ActiveVm {
     #[serde(default)]
     pub networking: Option<ActiveVmNetworking>,
+    /// Supervisor state: `defined`, `booting`, `running`, `stopping`,
+    /// `stopped`, or `failed`. Absent on CRNs that predate the field.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Older alias of `state == "running"`, kept because some CRNs only send
+    /// this flag.
+    #[serde(default)]
+    pub running: bool,
+    /// Agent-side allocation phase for a VM the supervisor does not know yet
+    /// (or knows dead). Absent once the supervisor owns the VM's state.
+    #[serde(default)]
+    pub allocation: Option<ActiveVmAllocation>,
+}
+
+/// The agent's phase for a VM it is still bringing up.
+///
+/// `state` is one of `planned`, `resolving`, `downloading`, or `failed`;
+/// `error` is set only for `failed` and carries a closed-vocabulary code plus
+/// its public sentence. The full reason stays in the node's log.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActiveVmAllocation {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub error: Option<AllocationError>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AllocationError {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Per-VM networking from a CRN's `/v2/about/executions/list`.
@@ -1218,6 +1253,52 @@ mod tests {
         let list: ActiveVmList = serde_json::from_value(json).unwrap();
         let (_, vm) = list.0.iter().next().unwrap();
         assert!(vm.networking.is_none());
+        assert!(vm.state.is_none());
+        assert!(!vm.running);
+        assert!(vm.allocation.is_none());
+    }
+
+    #[test]
+    fn deserialize_active_vm_stage_fields() {
+        let json = serde_json::json!({
+            "1111111111111111111111111111111111111111111111111111111111111111": {
+                "state": "booting",
+                "running": false,
+                "allocation": { "state": "downloading" }
+            },
+            "2222222222222222222222222222222222222222222222222222222222222222": {
+                "allocation": {
+                    "state": "failed",
+                    "error": {
+                        "code": "download_failed",
+                        "message": "A resource this VM needs could not be downloaded"
+                    }
+                }
+            }
+        });
+        let list: ActiveVmList = serde_json::from_value(json).unwrap();
+        let booting: ItemHash = "1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let vm = list.0.get(&booting).unwrap();
+        assert_eq!(vm.state.as_deref(), Some("booting"));
+        assert!(!vm.running);
+        assert_eq!(
+            vm.allocation.as_ref().unwrap().state.as_deref(),
+            Some("downloading")
+        );
+
+        let failed_hash: ItemHash =
+            "2222222222222222222222222222222222222222222222222222222222222222"
+                .parse()
+                .unwrap();
+        let failed = list.0.get(&failed_hash).unwrap();
+        let error = failed.allocation.as_ref().unwrap().error.as_ref().unwrap();
+        assert_eq!(error.code.as_deref(), Some("download_failed"));
+        assert_eq!(
+            error.message.as_deref(),
+            Some("A resource this VM needs could not be downloaded")
+        );
     }
 
     #[test]
