@@ -1705,8 +1705,11 @@ fn gpu_properties_from_node_gpu(gpu: &aleph_sdk::crns_list::Gpu) -> Result<GpuPr
 
 /// Fetch the active CRN list, honoring the `ALEPH_CRN_LIST_URL` override. Shared
 /// by the interactive picker (which spawns it in parallel) and the
-/// non-interactive `--crn` GPU path.
-pub(crate) async fn fetch_crn_list() -> Result<aleph_sdk::crns_list::CrnListResponse> {
+/// non-interactive `--crn` GPU path. When `crn` is set, the aggregator returns
+/// only that node (`?crn=<hash>`).
+pub(crate) async fn fetch_crn_list(
+    crn: Option<&str>,
+) -> Result<aleph_sdk::crns_list::CrnListResponse> {
     let raw = std::env::var("ALEPH_CRN_LIST_URL")
         .unwrap_or_else(|_| aleph_sdk::crns_list::DEFAULT_CRN_LIST_URL.to_string());
     let url = url::Url::parse(&raw).map_err(|e| anyhow!("invalid CRN list URL '{raw}': {e}"))?;
@@ -1714,21 +1717,22 @@ pub(crate) async fn fetch_crn_list() -> Result<aleph_sdk::crns_list::CrnListResp
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| anyhow!("failed to build HTTP client: {e}"))?;
-    aleph_sdk::crns_list::fetch_crns_list(&http, &url, true)
+    aleph_sdk::crns_list::fetch_crns_list(&http, &url, true, crn)
         .await
         .map_err(|e| anyhow!("failed to fetch CRN list from {url}: {e}"))
 }
 
 /// Resolve the GPU device(s) for a node pinned via `--crn` on the
-/// non-interactive path: fetch the CRN list and use the node's actual advertised
-/// GPU variant.
+/// non-interactive path: fetch only that node from the CRN list and use its
+/// actual advertised GPU variant.
 async fn resolve_pinned_node_gpu_props(
     options: &[GpuOption],
     model_ids: &[String],
     crn_hash: &NodeHash,
 ) -> Result<Vec<GpuProperties>> {
-    let list = fetch_crn_list().await?;
-    pinned_node_gpu_props_from_list(&list, options, model_ids, &crn_hash.to_string())
+    let crn = crn_hash.to_string();
+    let list = fetch_crn_list(Some(&crn)).await?;
+    pinned_node_gpu_props_from_list(&list, options, model_ids, &crn)
 }
 
 /// Pure core of [`resolve_pinned_node_gpu_props`]: pick the node from an

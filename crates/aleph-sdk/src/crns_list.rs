@@ -267,20 +267,34 @@ pub enum CrnListError {
     Parse(#[from] serde_json::Error),
 }
 
+/// Build the aggregator URL with the server-side filters applied.
+fn crn_list_url(url: &url::Url, only_active: bool, crn: Option<&str>) -> url::Url {
+    let mut url = url.clone();
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair(
+            "filter_inactive",
+            if only_active { "true" } else { "false" },
+        );
+        if let Some(crn) = crn {
+            query.append_pair("crn", crn);
+        }
+    }
+    url
+}
+
 /// Fetch and parse the CRN list from `url`.
 ///
 /// If `only_active` is true, inactive CRNs are filtered out by the server
-/// (adds `?filter_inactive=true`).
+/// (adds `?filter_inactive=true`). If `crn` is set, the server returns only
+/// that node (`?crn=<hash>`), keeping the rest of the feed out of the parse.
 pub async fn fetch_crns_list(
     http: &reqwest::Client,
     url: &url::Url,
     only_active: bool,
+    crn: Option<&str>,
 ) -> Result<CrnListResponse, CrnListError> {
-    let mut url = url.clone();
-    url.query_pairs_mut().append_pair(
-        "filter_inactive",
-        if only_active { "true" } else { "false" },
-    );
+    let url = crn_list_url(url, only_active, crn);
     let bytes = http
         .get(url)
         .send()
@@ -529,12 +543,50 @@ mod tests {
         assert_eq!(names, ["alpha", "delta-gpu"]);
     }
 
+    #[test]
+    fn crn_list_url_adds_filters() {
+        let base: url::Url = "https://crns-list.aleph.sh/crns.json".parse().unwrap();
+        let all = crn_list_url(&base, true, None);
+        assert_eq!(all.query(), Some("filter_inactive=true"));
+
+        let one = crn_list_url(&base, true, Some("abc"));
+        assert_eq!(one.query(), Some("filter_inactive=true&crn=abc"));
+
+        let inactive = crn_list_url(&base, false, None);
+        assert_eq!(inactive.query(), Some("filter_inactive=false"));
+    }
+
+    #[tokio::test]
+    async fn fetch_crns_list_passes_crn_filter() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/crns.json"))
+            .and(query_param("filter_inactive", "true"))
+            .and(query_param("crn", "abc"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "crns": [] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let url = url::Url::parse(&format!("{}/crns.json", server.uri())).unwrap();
+        let list = fetch_crns_list(&reqwest::Client::new(), &url, true, Some("abc"))
+            .await
+            .unwrap();
+        assert!(list.crns.is_empty());
+        server.verify().await;
+    }
+
     #[tokio::test]
     #[ignore = "hits the live CRN list aggregator"]
     async fn fetch_live_crns_list() {
         let http = reqwest::Client::new();
         let url = DEFAULT_CRN_LIST_URL.parse().unwrap();
-        let list = fetch_crns_list(&http, &url, true).await.unwrap();
+        let list = fetch_crns_list(&http, &url, true, None).await.unwrap();
         assert!(!list.crns.is_empty(), "aggregator returned no CRNs");
     }
 }

@@ -334,7 +334,7 @@ async fn prompt_gpu(
 
 fn spawn_crn_list_fetch() -> JoinHandle<Result<CrnListResponse, String>> {
     tokio::spawn(async move {
-        crate::commands::instance::fetch_crn_list()
+        crate::commands::instance::fetch_crn_list(None)
             .await
             .map_err(|e| e.to_string())
     })
