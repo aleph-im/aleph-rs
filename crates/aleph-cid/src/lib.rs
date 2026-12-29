@@ -7,10 +7,12 @@
 //!   serde support behind the `serde` feature.
 //! - [`verify`]: streaming CID hashers ([`verify::Hasher`]) for IPFS
 //!   CIDv0/CIDv1 (UnixFS dag-pb, 256 KiB chunks, raw leaves), plus
-//!   [`verify::compute_cid`] for one-shot CIDv0 computation.
+//!   [`verify::compute_cid`] for one-shot CIDv0 computation and
+//!   [`verify::FileBlocks`] to cut a file into blocks as its bytes arrive.
 //! - [`folder_hash`]: UnixFS directory DAG construction matching
 //!   `ipfs add -r` (plain directories and HAMT shards), with a block sink for
-//!   streaming the DAG into a CAR file.
+//!   streaming the DAG into a CAR file. The files come from disk, or from
+//!   roots that are already known.
 //! - [`car`]: CARv1 framing: header/block writers and a strict root reader.
 //!
 //! It deliberately contains no networking, signing, or async code, and no

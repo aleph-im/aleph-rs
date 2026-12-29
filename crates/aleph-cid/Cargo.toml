@@ -1,6 +1,6 @@
 [package]
 name = "aleph-cid"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "kubo-compatible IPFS CID computation for Aleph Cloud: UnixFS dag-pb hashing, HAMT-sharded directories and CARv1 framing."
 license = "MIT"

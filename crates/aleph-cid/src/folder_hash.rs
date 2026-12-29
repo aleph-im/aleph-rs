@@ -4,11 +4,13 @@
 //! same flat list of file paths. Used by `AlephClient::upload_folder_to_ipfs`
 //! to verify that the IPFS gateway returns the expected CID after upload.
 //!
-//! Two public entry points share the same walk:
+//! Three public entry points share the same walk:
 //! `hash_folder_root` discards the block bytes and returns just the root
 //! CID; `build_folder_dag` invokes a caller-supplied sink for each
 //! `(cid_bytes, block_bytes)` pair as the walk progresses, which the
-//! authenticated CAR upload path uses to stream the DAG into a tempfile.
+//! authenticated CAR upload path uses to stream the DAG into a tempfile;
+//! `build_folder_dag_from_roots` takes files that were already cut into blocks
+//! (see `verify::FileBlocks`) and builds only the directories above them.
 //!
 //! # Test goldens
 //!
@@ -18,14 +20,19 @@
 
 use crate::cid::Cid;
 use crate::proto::{merkledag, unixfs};
-use crate::verify::{DAG_PB_CODEC, DagNode, Hasher, encode_multihash, encode_pbnode_canonical};
+pub use crate::verify::BlockSink;
+use crate::verify::{
+    DAG_PB_CODEC, DagNode, FileRoot, Hasher, cid_bytes_to_cid, encode_multihash,
+    encode_pbnode_canonical,
+};
 use crate::{CidVersion, FolderEntry, UploadFolderOptions};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FolderHashError {
@@ -39,50 +46,90 @@ pub enum FolderHashError {
     HamtDepthExceeded,
     #[error("sink error: {0}")]
     Sink(#[source] std::io::Error),
+    #[error("{0:?} is both a file and a folder")]
+    Conflict(String),
+    #[error("invalid relative path: {0:?}")]
+    BadPath(String),
+    #[error("duplicate file: {0:?}")]
+    Duplicate(String),
 }
 
-/// Visitor sink for `build_folder_dag`.
-///
-/// Called once per emitted block as `(cid_bytes, block_bytes)`. For dag-pb
-/// nodes `block_bytes` is the canonical pbnode encoding; for raw leaves it is
-/// the raw chunk. The root block is always emitted last.
-pub type BlockSink<'a> = dyn FnMut(&[u8], &[u8]) -> std::io::Result<()> + 'a;
+/// A file whose DAG is already built, and its place in a folder.
+#[derive(Debug, Clone)]
+pub struct NamedFile {
+    /// Relative path from the folder root, forward-slash separated.
+    pub relative_path: String,
+    pub root: FileRoot,
+}
+
+/// Where the root node of a file in the tree comes from.
+trait FileSource {
+    fn dag_node(&self, cid_v1: bool, sink: &mut BlockSink<'_>) -> Result<DagNode, FolderHashError>;
+}
+
+/// A file on disk: read and hashed, its blocks go to the sink.
+impl FileSource for &Path {
+    fn dag_node(&self, cid_v1: bool, sink: &mut BlockSink<'_>) -> Result<DagNode, FolderHashError> {
+        hash_file_with_sink(self, cid_v1, sink)
+    }
+}
+
+/// A known root: its blocks were emitted when the file was cut.
+impl FileSource for &FileRoot {
+    fn dag_node(&self, _: bool, _: &mut BlockSink<'_>) -> Result<DagNode, FolderHashError> {
+        Ok(DagNode {
+            cid_bytes: self.cid_bytes.clone(),
+            cumulative_size: self.cumulative_size,
+            data_size: self.data_size,
+        })
+    }
+}
 
 /// A node in the in-memory folder tree, before hashing.
 #[derive(Debug)]
-enum TreeNode {
-    File(PathBuf),
-    Dir(BTreeMap<String, TreeNode>),
+enum TreeNode<F> {
+    File(F),
+    Dir(BTreeMap<String, TreeNode<F>>),
 }
 
-/// Build a nested tree from a flat list of `FolderEntry` whose `relative_path`
-/// is forward-slash separated. The returned map represents the root directory.
-fn build_tree(entries: &[FolderEntry]) -> BTreeMap<String, TreeNode> {
-    let mut root: BTreeMap<String, TreeNode> = BTreeMap::new();
-    for entry in entries {
+/// Build a nested tree from a flat list of files, each with its forward-slash
+/// separated relative path. The returned map represents the root directory.
+fn build_tree<'a, F>(
+    files: impl IntoIterator<Item = (&'a str, F)>,
+) -> Result<BTreeMap<String, TreeNode<F>>, FolderHashError> {
+    let mut root = BTreeMap::new();
+    for (path, file) in files {
+        let segments: Vec<&str> = path.split('/').collect();
+        if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
+            return Err(FolderHashError::BadPath(path.to_string()));
+        }
+        let (last, parents) = segments.split_last().expect("split yields a segment");
+
         let mut cursor = &mut root;
-        let segments: Vec<&str> = entry.relative_path.split('/').collect();
-        let (last, parents) = segments.split_last().expect("non-empty relative path");
-        for part in parents {
+        for (depth, part) in parents.iter().enumerate() {
             let next = cursor
                 .entry((*part).to_string())
                 .or_insert_with(|| TreeNode::Dir(BTreeMap::new()));
             cursor = match next {
                 TreeNode::Dir(map) => map,
                 TreeNode::File(_) => {
-                    panic!(
-                        "folder tree: {} is both a file and a directory prefix",
-                        part
-                    );
+                    return Err(FolderHashError::Conflict(segments[..=depth].join("/")));
                 }
             };
         }
-        cursor.insert(
-            (*last).to_string(),
-            TreeNode::File(entry.absolute_path.clone()),
-        );
+        match cursor.entry((*last).to_string()) {
+            Entry::Vacant(slot) => {
+                slot.insert(TreeNode::File(file));
+            }
+            Entry::Occupied(slot) => {
+                return Err(match slot.get() {
+                    TreeNode::File(_) => FolderHashError::Duplicate(path.to_string()),
+                    TreeNode::Dir(_) => FolderHashError::Conflict(path.to_string()),
+                });
+            }
+        }
     }
-    root
+    Ok(root)
 }
 
 /// One entry to attach under a directory or HAMT node.
@@ -371,13 +418,45 @@ fn build_hamt_node_with_sink(
 /// `sink` is invoked once per emitted block as `(cid_bytes, block_bytes)`. For
 /// dag-pb nodes `block_bytes` is the canonical pbnode encoding; for raw leaves
 /// it is the raw chunk. The root block is emitted last.
+///
+/// The paths of `entries` are checked before the first block is emitted: a path
+/// that is both a file and a folder, one given twice, and one with an empty,
+/// `.` or `..` segment are errors. `collect_folder_files` returns none of these.
 pub fn build_folder_dag(
     entries: &[FolderEntry],
     opts: &UploadFolderOptions,
     sink: &mut BlockSink<'_>,
 ) -> Result<Cid, FolderHashError> {
-    let tree = build_tree(entries);
+    let tree = build_tree(
+        entries
+            .iter()
+            .map(|e| (e.relative_path.as_str(), e.absolute_path.as_path())),
+    )?;
     let cid_v1 = matches!(opts.cid_version, CidVersion::V1);
+    let root = hash_dir_with_sink(&tree, cid_v1, sink)?;
+    Ok(cid_bytes_to_cid(&root.cid_bytes))
+}
+
+/// Build the directories above files whose roots are already known. Returns
+/// the root CID.
+///
+/// `sink` receives the directory blocks only, the root last: the blocks of the
+/// files were given to the sink of [`FileBlocks`](crate::verify::FileBlocks).
+/// With `cid_v1`, together they are the blocks [`build_folder_dag`] emits for
+/// the same files as CIDv1, in another order.
+///
+/// `cid_v1` is the CID version of the directories; the files keep the roots
+/// they come with. The paths are checked as in [`build_folder_dag`]. An empty
+/// `files` gives the empty directory.
+///
+/// The walk recurses once per folder level: bound the depth of paths that come
+/// from an untrusted source, or thousands of levels can overflow the stack.
+pub fn build_folder_dag_from_roots(
+    files: &[NamedFile],
+    cid_v1: bool,
+    sink: &mut BlockSink<'_>,
+) -> Result<Cid, FolderHashError> {
+    let tree = build_tree(files.iter().map(|f| (f.relative_path.as_str(), &f.root)))?;
     let root = hash_dir_with_sink(&tree, cid_v1, sink)?;
     Ok(cid_bytes_to_cid(&root.cid_bytes))
 }
@@ -408,15 +487,15 @@ pub fn hash_folder_root(
     build_folder_dag(entries, opts, &mut |_, _| Ok(()))
 }
 
-fn hash_dir_with_sink(
-    tree: &BTreeMap<String, TreeNode>,
+fn hash_dir_with_sink<F: FileSource>(
+    tree: &BTreeMap<String, TreeNode<F>>,
     cid_v1: bool,
     sink: &mut BlockSink<'_>,
 ) -> Result<DagNode, FolderHashError> {
     let mut children: Vec<ChildLink> = Vec::with_capacity(tree.len());
     for (name, node) in tree {
         let dag = match node {
-            TreeNode::File(path) => hash_file_with_sink(path, cid_v1, sink)?,
+            TreeNode::File(file) => file.dag_node(cid_v1, sink)?,
             TreeNode::Dir(sub) => hash_dir_with_sink(sub, cid_v1, sink)?,
         };
         children.push(ChildLink {
@@ -434,7 +513,7 @@ fn hash_dir_with_sink(
 }
 
 fn hash_file_with_sink(
-    path: &std::path::Path,
+    path: &Path,
     cid_v1: bool,
     sink: &mut BlockSink<'_>,
 ) -> Result<DagNode, FolderHashError> {
@@ -470,37 +549,17 @@ fn hash_file_with_sink(
         .map_err(FolderHashError::Sink)
 }
 
-fn cid_bytes_to_cid(bytes: &[u8]) -> Cid {
-    // CIDv1 binary starts with 0x01 (version byte); CIDv0 binary is a bare
-    // sha2-256 multihash starting with 0x12 (multihash code). Mirrors the
-    // byte-sniff in `verify::Hasher::finalize`.
-    let cid_str = if bytes.first() == Some(&0x01) {
-        let parsed = ::cid::Cid::try_from(bytes).expect("hash_folder_root produces valid CIDs");
-        parsed.to_string()
-    } else {
-        let mh = multihash::Multihash::<64>::from_bytes(bytes)
-            .expect("CIDv0 multihash bytes must parse");
-        let parsed = ::cid::Cid::new_v0(mh).expect("valid sha2-256 multihash");
-        parsed.to_string()
-    };
-    Cid::try_from(cid_str.as_str()).expect("round-trip CID parse")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn entry(rel: &str) -> FolderEntry {
-        FolderEntry {
-            relative_path: rel.to_string(),
-            absolute_path: PathBuf::from(format!("/abs/{rel}")),
-        }
+    fn tree(paths: &[&'static str]) -> BTreeMap<String, TreeNode<()>> {
+        build_tree(paths.iter().map(|p| (*p, ()))).unwrap()
     }
 
     #[test]
     fn build_tree_flat() {
-        let entries = vec![entry("a.txt"), entry("b.txt")];
-        let tree = build_tree(&entries);
+        let tree = tree(&["a.txt", "b.txt"]);
         assert_eq!(tree.len(), 2);
         assert!(matches!(tree.get("a.txt"), Some(TreeNode::File(_))));
         assert!(matches!(tree.get("b.txt"), Some(TreeNode::File(_))));
@@ -508,12 +567,7 @@ mod tests {
 
     #[test]
     fn build_tree_nested() {
-        let entries = vec![
-            entry("top.txt"),
-            entry("sub/inner.txt"),
-            entry("sub/deeper/leaf.txt"),
-        ];
-        let tree = build_tree(&entries);
+        let tree = tree(&["top.txt", "sub/inner.txt", "sub/deeper/leaf.txt"]);
         assert!(matches!(tree.get("top.txt"), Some(TreeNode::File(_))));
         let sub = match tree.get("sub") {
             Some(TreeNode::Dir(m)) => m,
@@ -529,8 +583,7 @@ mod tests {
 
     #[test]
     fn build_tree_alphabetic_via_btreemap() {
-        let entries = vec![entry("zebra.txt"), entry("apple.txt"), entry("mango.txt")];
-        let tree = build_tree(&entries);
+        let tree = tree(&["zebra.txt", "apple.txt", "mango.txt"]);
         let names: Vec<&String> = tree.keys().collect();
         assert_eq!(names, vec!["apple.txt", "mango.txt", "zebra.txt"]);
     }
