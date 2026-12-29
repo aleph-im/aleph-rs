@@ -77,6 +77,13 @@ pub(crate) fn encode_multihash(digest: &[u8]) -> Vec<u8> {
     mh
 }
 
+/// Receives the blocks of a DAG as they are built.
+///
+/// Called once per emitted block as `(cid_bytes, block_bytes)`. For dag-pb
+/// nodes `block_bytes` is the canonical pbnode encoding; for raw leaves it is
+/// the raw chunk. The root block is always emitted last.
+pub type BlockSink<'a> = dyn FnMut(&[u8], &[u8]) -> std::io::Result<()> + 'a;
+
 /// A dag-pb node (leaf or internal) used during tree construction.
 #[derive(Debug)]
 pub struct DagNode {
@@ -314,11 +321,10 @@ impl Hasher {
 
     /// Like `update`, but invokes `sink` for each complete leaf (raw or
     /// pbnode-wrapped) as it is finalized.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn update_with_sink(
         &mut self,
         data: &[u8],
-        sink: &mut dyn FnMut(&[u8], &[u8]) -> std::io::Result<()>,
+        sink: &mut BlockSink<'_>,
     ) -> std::io::Result<()> {
         match self {
             Self::CidRaw { hasher, .. } => {
@@ -359,11 +365,7 @@ impl Hasher {
     /// Returns the root `DagNode`.
     ///
     /// Panics if called on a `CidRaw` hasher.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn finalize_with_sink(
-        self,
-        sink: &mut dyn FnMut(&[u8], &[u8]) -> std::io::Result<()>,
-    ) -> std::io::Result<DagNode> {
+    pub(crate) fn finalize_with_sink(self, sink: &mut BlockSink<'_>) -> std::io::Result<DagNode> {
         match self {
             Self::DagPb {
                 buffer,
@@ -490,6 +492,85 @@ impl Hasher {
                 Cid::try_from(computed_cid_str.as_str()).expect("computed CID is always valid")
             }
         }
+    }
+}
+
+/// Converts the binary CID of a node this crate built.
+pub(crate) fn cid_bytes_to_cid(bytes: &[u8]) -> Cid {
+    // CIDv1 binary starts with 0x01 (version byte); CIDv0 binary is a bare
+    // sha2-256 multihash starting with 0x12 (multihash code). Mirrors the
+    // byte-sniff in `Hasher::finalize`.
+    let cid_str = if bytes.first() == Some(&0x01) {
+        let parsed = LibCid::try_from(bytes).expect("CIDv1 bytes must parse");
+        parsed.to_string()
+    } else {
+        let mh = multihash::Multihash::<64>::from_bytes(bytes)
+            .expect("CIDv0 multihash bytes must parse");
+        let parsed = LibCid::new_v0(mh).expect("valid sha2-256 multihash");
+        parsed.to_string()
+    };
+    Cid::try_from(cid_str.as_str()).expect("round-trip CID parse")
+}
+
+/// The root of one file's DAG.
+#[derive(Debug, Clone)]
+pub struct FileRoot {
+    /// The binary CID, as a directory links to it.
+    pub cid_bytes: Vec<u8>,
+    /// Size of all the blocks of the DAG, the root included.
+    pub cumulative_size: u64,
+    /// Size of the file's content.
+    pub data_size: u64,
+}
+
+impl FileRoot {
+    /// The root as a [`Cid`].
+    ///
+    /// Panics if `cid_bytes` is not a valid binary CID, which cannot happen
+    /// for a root that [`FileBlocks::finish`] returned.
+    pub fn cid(&self) -> Cid {
+        cid_bytes_to_cid(&self.cid_bytes)
+    }
+}
+
+/// Cuts one file into blocks as its bytes arrive: CID version 1, raw leaves,
+/// 256 KiB pieces.
+///
+/// The root is the CID that [`Hasher::for_ipfs_v1_raw_leaves`] computes for
+/// the same bytes. After an error of the sink the state is undefined: drop the
+/// value and start the file again.
+#[derive(Debug)]
+pub struct FileBlocks {
+    hasher: Hasher,
+}
+
+impl FileBlocks {
+    pub fn new() -> Self {
+        Self {
+            hasher: Hasher::for_ipfs_v1_raw_leaves(),
+        }
+    }
+
+    /// Adds the next bytes of the file, giving `sink` each block they complete.
+    pub fn update(&mut self, data: &[u8], sink: &mut BlockSink<'_>) -> std::io::Result<()> {
+        self.hasher.update_with_sink(data, sink)
+    }
+
+    /// Ends the file: gives `sink` the last piece and the nodes above the
+    /// pieces, the root last. An empty file is one empty block.
+    pub fn finish(self, sink: &mut BlockSink<'_>) -> std::io::Result<FileRoot> {
+        let root = self.hasher.finalize_with_sink(sink)?;
+        Ok(FileRoot {
+            cid_bytes: root.cid_bytes,
+            cumulative_size: root.cumulative_size,
+            data_size: root.data_size,
+        })
+    }
+}
+
+impl Default for FileBlocks {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

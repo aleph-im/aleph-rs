@@ -1,6 +1,6 @@
 [package]
 name = "aleph-cid-python"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Python bindings for aleph-cid: kubo-compatible IPFS CID computation"
@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # Path for in-repo development, version when packaged: the sdist built by
 # maturin vendors the path dependency, wheels are self-contained.
-aleph-cid = { version = "0.1.0", path = "../aleph-cid" }
+aleph-cid = { version = "0.2.0", path = "../aleph-cid" }
 pyo3 = { version = "0.28", features = ["abi3-py310"] }
 tempfile = { version = "3" }
 

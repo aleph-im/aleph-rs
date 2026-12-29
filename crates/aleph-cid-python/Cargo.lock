@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aleph-cid"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bs58",
  "cid",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "aleph-cid-python"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aleph-cid",
  "pyo3",
