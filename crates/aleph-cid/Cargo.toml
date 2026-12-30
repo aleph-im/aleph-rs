@@ -2,12 +2,13 @@
 name = "aleph-cid"
 version = "0.2.0"
 edition = "2024"
-description = "kubo-compatible IPFS CID computation for Aleph Cloud: UnixFS dag-pb hashing, HAMT-sharded directories and CARv1 framing."
+description = "kubo-compatible IPFS CID computation for Aleph Cloud: UnixFS dag-pb hashing, HAMT-sharded directories and CARv1 framing, and strict readers for all of them."
 license = "MIT"
 repository = "https://github.com/aleph-im/aleph-rs"
 homepage = "https://github.com/aleph-im/aleph-rs"
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
 bs58 = { workspace = true }
 cid = { workspace = true }
 multihash = { workspace = true }
@@ -20,6 +21,8 @@ walkdir = { workspace = true }
 
 [features]
 default = []
+# Checking blocks whose CID has a blake3 hash (`verify::verify_block`).
+blake3 = ["dep:blake3"]
 # serde impls for `cid::Cid` (string round-trip). Enabled by aleph-types.
 serde = ["dep:serde"]
 

@@ -2,15 +2,22 @@
 //!
 //! Reference: <https://ipld.io/specs/transport/car/carv1/>
 //!
-//! Provides hand-rolled writers (`write_carv1_header`, `write_block_frame`)
-//! and a strict reader (`read_carv1_root`) that heph re-uses to validate
-//! uploaded CARs in its stub `add_car` handler.
+//! Provides hand-rolled writers (`write_carv1_header`, `write_block_frame`),
+//! a strict reader (`read_carv1_root`) that heph re-uses to validate
+//! uploaded CARs in its stub `add_car` handler, and readers of the blocks:
+//! `CarReader` from a `Read` or a slice, `CarDecoder` from bytes that arrive.
 
+use crate::cid::{BinaryCid, read_binary_cid};
+use crate::wire::uvarint;
 use std::io::{self, Read, Write};
 
 /// Upper bound on the declared CARv1 header size. A single-root header is
 /// ~40 bytes; this cap exists to bound allocations from a malicious varint.
 pub(crate) const MAX_CAR_HEADER_BYTES: usize = 8 * 1024;
+
+/// Upper bound on one block of a CAR with its CID, as go-car has it. Blocks of
+/// more than 2 MiB do not travel over bitswap, so real ones are far below.
+pub const MAX_CAR_SECTION_BYTES: usize = 8 * 1024 * 1024;
 
 /// Write an unsigned LEB128 varint.
 pub(crate) fn write_uvarint<W: Write>(w: &mut W, mut n: u64) -> io::Result<()> {
@@ -90,7 +97,7 @@ pub fn write_block_frame<W: Write>(
     w.write_all(block_bytes)
 }
 
-/// Errors produced by [`read_carv1_root`].
+/// Errors produced by [`read_carv1_root`], [`CarReader`] and [`CarDecoder`].
 #[derive(Debug, thiserror::Error)]
 pub enum InvalidCarFile {
     #[error("malformed varint")]
@@ -107,6 +114,12 @@ pub enum InvalidCarFile {
     BadRootCount { got: usize },
     #[error("malformed root CID")]
     MalformedRootCid,
+    #[error("block exceeds maximum ({MAX_CAR_SECTION_BYTES} bytes)")]
+    BlockTooLarge,
+    #[error("truncated CAR block")]
+    TruncatedBlock,
+    #[error("malformed CID of a block")]
+    MalformedBlockCid,
     #[error("I/O error reading CAR file: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -129,7 +142,10 @@ pub(crate) fn read_carv1_root_from<R: Read>(r: &mut R) -> Result<String, Invalid
     let mut header = vec![0u8; header_len as usize];
     r.read_exact(&mut header)
         .map_err(|_| InvalidCarFile::TruncatedHeader)?;
-    parse_dagcbor_header(&header)
+    match &parse_dagcbor_header(&header)?[..] {
+        [root] => Ok(root.to_string()),
+        roots => Err(InvalidCarFile::BadRootCount { got: roots.len() }),
+    }
 }
 
 fn read_uvarint_checked<R: Read>(r: &mut R) -> Result<u64, InvalidCarFile> {
@@ -156,37 +172,28 @@ fn read_uvarint_checked<R: Read>(r: &mut R) -> Result<u64, InvalidCarFile> {
     Err(InvalidCarFile::MalformedVarint)
 }
 
-/// Parse the fixed `{"roots":[<cid>],"version":1}` shape this module emits.
-/// Accept entries in either order (defensive parity with the pyaleph parser).
-fn parse_dagcbor_header(bytes: &[u8]) -> Result<String, InvalidCarFile> {
+/// Parse the fixed `{"roots":[<cid>...],"version":1}` shape and return the
+/// roots, of which there can be none or several. Accept entries in either
+/// order (defensive parity with the pyaleph parser).
+fn parse_dagcbor_header(bytes: &[u8]) -> Result<Vec<BinaryCid>, InvalidCarFile> {
     let mut cur = HeaderCursor::new(bytes);
     let head = cur.next_byte()?;
     if head != 0xA2 {
         return Err(InvalidCarFile::MalformedHeader);
     }
-    let mut roots_cid: Option<Vec<u8>> = None;
-    let mut roots_count: Option<usize> = None;
+    let mut roots: Option<Vec<BinaryCid>> = None;
     let mut version: Option<u64> = None;
     for _ in 0..2 {
         let key = cur.read_text()?;
         match key.as_str() {
             "roots" => {
                 let n = cur.read_array_header()?;
-                roots_count = Some(n);
-                if n != 1 {
-                    // Report early - we cannot safely skip unknown array entries.
-                    return Err(InvalidCarFile::BadRootCount { got: n });
+                // Not sized by `n`, which nothing backs yet.
+                let mut cids = Vec::new();
+                for _ in 0..n {
+                    cids.push(cur.read_cid()?);
                 }
-                let tag1 = cur.next_byte()?;
-                let tag2 = cur.next_byte()?;
-                if tag1 != 0xD8 || tag2 != 0x2A {
-                    return Err(InvalidCarFile::MalformedRootCid);
-                }
-                let bs = cur.read_bytestring()?;
-                if bs.is_empty() || bs[0] != 0x00 {
-                    return Err(InvalidCarFile::MalformedRootCid);
-                }
-                roots_cid = Some(bs[1..].to_vec());
+                roots = Some(cids);
             }
             "version" => {
                 version = Some(cur.read_uint()?);
@@ -194,18 +201,14 @@ fn parse_dagcbor_header(bytes: &[u8]) -> Result<String, InvalidCarFile> {
             _ => return Err(InvalidCarFile::MalformedHeader),
         }
     }
-    if roots_count.is_none() {
-        return Err(InvalidCarFile::MalformedHeader);
-    }
-    let cid_bytes = roots_cid.ok_or(InvalidCarFile::MalformedRootCid)?;
+    let roots = roots.ok_or(InvalidCarFile::MalformedHeader)?;
     let version = version.ok_or(InvalidCarFile::MalformedHeader)?;
     if version != 1 {
         return Err(InvalidCarFile::UnsupportedVersion { got: version });
     }
-    let cid = ::cid::Cid::try_from(&cid_bytes[..]).map_err(|_| InvalidCarFile::MalformedRootCid)?;
     // Trailing bytes inside the declared header length are silently accepted.
     // Producers we control never pad; aligns with pyaleph's parser behaviour.
-    Ok(cid.to_string())
+    Ok(roots)
 }
 
 struct HeaderCursor<'a> {
@@ -277,6 +280,19 @@ impl<'a> HeaderCursor<'a> {
         };
         self.take(len)
     }
+    /// Tag 42, then a byte string: 0x00 and the binary CID.
+    fn read_cid(&mut self) -> Result<BinaryCid, InvalidCarFile> {
+        if [self.next_byte()?, self.next_byte()?] != [0xD8, 0x2A] {
+            return Err(InvalidCarFile::MalformedRootCid);
+        }
+        let mut bytes = self
+            .read_bytestring()?
+            .strip_prefix(&[0x00])
+            .ok_or(InvalidCarFile::MalformedRootCid)?;
+        read_binary_cid(&mut bytes)
+            .filter(|_| bytes.is_empty())
+            .ok_or(InvalidCarFile::MalformedRootCid)
+    }
     fn read_uint(&mut self) -> Result<u64, InvalidCarFile> {
         let head = self.next_byte()?;
         match head {
@@ -286,6 +302,189 @@ impl<'a> HeaderCursor<'a> {
             0x1A => Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()) as u64),
             0x1B => Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap())),
             _ => Err(InvalidCarFile::MalformedHeader),
+        }
+    }
+}
+
+/// One block of a CAR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarBlock {
+    /// What the file says the block is: nothing has checked it. See
+    /// [`verify_block`](crate::verify::verify_block).
+    pub cid: BinaryCid,
+    pub data: Vec<u8>,
+}
+
+/// Reads a CARv1 as its bytes arrive: [`push`](Self::push) them, take the
+/// blocks they complete, and [`finish`](Self::finish) at the end.
+///
+/// It is for bytes that no `Read` gives, those of an async stream first:
+///
+/// ```
+/// # use aleph_cid::car::{CarDecoder, InvalidCarFile};
+/// # async fn next_piece() -> Option<Vec<u8>> { None }
+/// # async fn read() -> Result<(), InvalidCarFile> {
+/// let mut decoder = CarDecoder::new();
+/// while let Some(piece) = next_piece().await {
+///     decoder.push(&piece);
+///     while let Some(block) = decoder.next_block()? {
+///         // check the block, keep it
+///     }
+/// }
+/// decoder.finish()
+/// # }
+/// ```
+///
+/// It holds what was pushed and not yet taken: take the blocks after each piece.
+#[derive(Debug, Default)]
+pub struct CarDecoder {
+    buffer: Vec<u8>,
+    /// How much of `buffer` is read already.
+    at: usize,
+    roots: Option<Vec<BinaryCid>>,
+}
+
+impl CarDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the next bytes of the file.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.drain(..self.at);
+        self.at = 0;
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// The roots that the header names, possibly none, or `None` when the
+    /// header has not arrived whole.
+    pub fn roots(&mut self) -> Result<Option<&[BinaryCid]>, InvalidCarFile> {
+        if self.roots.is_none() {
+            let section = self.section(MAX_CAR_HEADER_BYTES, InvalidCarFile::HeaderTooLarge)?;
+            if let Some((header, end)) = section {
+                self.roots = Some(parse_dagcbor_header(header)?);
+                self.at = end;
+            }
+        }
+        Ok(self.roots.as_deref())
+    }
+
+    /// The next block, or `None` when it has not arrived whole.
+    pub fn next_block(&mut self) -> Result<Option<CarBlock>, InvalidCarFile> {
+        if self.roots()?.is_none() {
+            return Ok(None);
+        }
+        let section = self.section(MAX_CAR_SECTION_BYTES, InvalidCarFile::BlockTooLarge)?;
+        let Some((mut section, end)) = section else {
+            return Ok(None);
+        };
+        let cid = read_binary_cid(&mut section).ok_or(InvalidCarFile::MalformedBlockCid)?;
+        let data = section.to_vec();
+        self.at = end;
+        Ok(Some(CarBlock { cid, data }))
+    }
+
+    /// Ends the file: an error if it was cut. Call it when
+    /// [`next_block`](Self::next_block) has no more blocks.
+    pub fn finish(mut self) -> Result<(), InvalidCarFile> {
+        self.check_end()
+    }
+
+    fn check_end(&mut self) -> Result<(), InvalidCarFile> {
+        if self.roots()?.is_none() {
+            return Err(InvalidCarFile::TruncatedHeader);
+        }
+        if self.at < self.buffer.len() {
+            return Err(InvalidCarFile::TruncatedBlock);
+        }
+        Ok(())
+    }
+
+    /// The bytes of the next section and where it ends in `buffer`, or `None`
+    /// when it has not arrived whole. One longer than `max` is `too_large`.
+    fn section(
+        &self,
+        max: usize,
+        too_large: InvalidCarFile,
+    ) -> Result<Option<(&[u8], usize)>, InvalidCarFile> {
+        let rest = &self.buffer[self.at..];
+        let Some((len, prefix)) = uvarint(rest).map_err(|_| InvalidCarFile::MalformedVarint)?
+        else {
+            return Ok(None);
+        };
+        // The multiformats refuse a number written longer than needed.
+        if prefix > 1 && rest[prefix - 1] == 0 {
+            return Err(InvalidCarFile::MalformedVarint);
+        }
+        if len > max as u64 {
+            return Err(too_large);
+        }
+        let end = prefix + len as usize;
+        Ok(rest.get(prefix..end).map(|bytes| (bytes, self.at + end)))
+    }
+}
+
+/// Reads the blocks of a CARv1 one by one, from a `Read` or a byte slice. For
+/// an async source, see [`CarDecoder`].
+#[derive(Debug)]
+pub struct CarReader<R> {
+    reader: R,
+    /// Where `reader` writes.
+    piece: Vec<u8>,
+    decoder: CarDecoder,
+    roots: Vec<BinaryCid>,
+}
+
+impl<R: Read> CarReader<R> {
+    /// Reads the header. `reader` needs no buffer of its own.
+    pub fn new(reader: R) -> Result<Self, InvalidCarFile> {
+        let mut car = Self {
+            reader,
+            piece: vec![0; 64 * 1024],
+            decoder: CarDecoder::new(),
+            roots: Vec::new(),
+        };
+        loop {
+            if let Some(roots) = car.decoder.roots()? {
+                car.roots = roots.to_vec();
+                return Ok(car);
+            }
+            if !car.fill()? {
+                return Err(InvalidCarFile::TruncatedHeader);
+            }
+        }
+    }
+
+    /// The roots that the header names. There can be none.
+    pub fn roots(&self) -> &[BinaryCid] {
+        &self.roots
+    }
+
+    /// The next block, or `None` at the end of the file. After an error there
+    /// is nothing more to read.
+    pub fn next_block(&mut self) -> Result<Option<CarBlock>, InvalidCarFile> {
+        loop {
+            if let Some(block) = self.decoder.next_block()? {
+                return Ok(Some(block));
+            }
+            if !self.fill()? {
+                self.decoder.check_end()?;
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Reads some more bytes. `false` at the end of the file.
+    fn fill(&mut self) -> io::Result<bool> {
+        loop {
+            match self.reader.read(&mut self.piece) {
+                Ok(read) => {
+                    self.decoder.push(&self.piece[..read]);
+                    return Ok(read > 0);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
         }
     }
 }

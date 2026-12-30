@@ -1,7 +1,7 @@
 use crate::cid::Cid;
 use cid::Cid as LibCid;
 use prost::Message;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 /// Encode a protobuf varint (LEB128).
 fn encode_varint(mut value: u64, buf: &mut Vec<u8>) {
@@ -571,6 +571,23 @@ impl FileBlocks {
 impl Default for FileBlocks {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whether `bytes` are the block that `cid` names.
+///
+/// Knows sha2-256, sha2-512, identity (the CID holds the bytes themselves) and,
+/// with the feature `blake3`, blake3 of 32 bytes. A CID of any other hash is
+/// `false`, and so is one with a shortened digest, which proves less.
+pub fn verify_block(cid: &LibCid, bytes: &[u8]) -> bool {
+    let digest = cid.hash().digest();
+    match cid.hash().code() {
+        0x00 => digest == bytes,
+        0x12 => digest == &Sha256::digest(bytes)[..],
+        0x13 => digest == &Sha512::digest(bytes)[..],
+        #[cfg(feature = "blake3")]
+        0x1e => digest == blake3::hash(bytes).as_bytes(),
+        _ => false,
     }
 }
 

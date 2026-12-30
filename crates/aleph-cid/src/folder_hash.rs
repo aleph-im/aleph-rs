@@ -266,7 +266,7 @@ pub(crate) fn test_bit(bf: &[u8; 32], slot: u8) -> bool {
 const HAMT_FANOUT: u32 = 256;
 
 /// UnixFS hashType code for murmur3-x64-64.
-const HAMT_HASH_TYPE: u64 = 0x22;
+pub(crate) const HAMT_HASH_TYPE: u64 = 0x22;
 
 /// Murmur3 seed used by go-ipfs HAMT.
 const HAMT_MURMUR_SEED: u32 = 0;
@@ -275,10 +275,10 @@ const HAMT_MURMUR_SEED: u32 = 0;
 ///
 /// Kubo uses spaolacci/murmur3 `Sum64`, which returns the LOW 64 bits of the
 /// x64_128 hash. We reproduce that by computing x64_128 and downcasting.
-fn hamt_hash_name(name: &str) -> u64 {
+pub(crate) fn hamt_hash_name(name: &[u8]) -> u64 {
     use murmur3::murmur3_x64_128;
     use std::io::Cursor;
-    let h128 = murmur3_x64_128(&mut Cursor::new(name.as_bytes()), HAMT_MURMUR_SEED)
+    let h128 = murmur3_x64_128(&mut Cursor::new(name), HAMT_MURMUR_SEED)
         .expect("in-memory cursor read cannot fail");
     h128 as u64
 }
@@ -311,7 +311,7 @@ fn build_hamt_root_with_sink(
 ) -> Result<DagNode, FolderHashError> {
     let hashed: Vec<(u64, ChildLink)> = children
         .iter()
-        .map(|c| (hamt_hash_name(&c.name), c.clone()))
+        .map(|c| (hamt_hash_name(c.name.as_bytes()), c.clone()))
         .collect();
     build_hamt_node_with_sink(&hashed, 0, cid_v1, sink)
 }

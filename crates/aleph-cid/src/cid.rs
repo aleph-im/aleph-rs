@@ -2,6 +2,12 @@ use std::convert::TryFrom;
 use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
+/// A CID in its binary form: checked, small and without allocations, as the
+/// functions that read blocks take and return it. [`Cid`] is its text.
+///
+/// It holds digests of up to 64 bytes, so a longer identity CID is refused.
+pub use ::cid::Cid as BinaryCid;
+
 /// Newtype for IPFS CIDv0 (base58-encoded, starts with "Qm", 46 characters).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -192,6 +198,42 @@ impl From<CidV1> for Cid {
     fn from(value: CidV1) -> Self {
         Cid::V1(value)
     }
+}
+
+/// The text of a short identity CID (`bafkqaaa`) is under the 40 characters
+/// that `Cid::try_from` asks for: it converts here, and not back from a string.
+impl From<BinaryCid> for Cid {
+    fn from(value: BinaryCid) -> Self {
+        let text = value.to_string();
+        match value.version() {
+            ::cid::Version::V0 => Cid::V0(CidV0(text)),
+            ::cid::Version::V1 => Cid::V1(CidV1(text)),
+        }
+    }
+}
+
+/// Fails on text that has only the shape of a CID, which [`Cid`] accepts.
+impl TryFrom<&Cid> for BinaryCid {
+    type Error = CidError;
+
+    fn try_from(value: &Cid) -> Result<Self, Self::Error> {
+        // The parser would skip all that comes before "/ipfs/".
+        if value.as_str().contains('/') {
+            return Err(CidError::InvalidFormat);
+        }
+        value.as_str().parse().map_err(|_| CidError::InvalidFormat)
+    }
+}
+
+/// The version 1 form of a CID: `Qm...` and its `bafy...` name one content.
+/// A CID of version 1 is returned as it is.
+pub fn to_v1(cid: &BinaryCid) -> BinaryCid {
+    BinaryCid::new_v1(cid.codec(), *cid.hash())
+}
+
+/// Reads the CID that `bytes` begins with, and leaves in `bytes` what follows.
+pub(crate) fn read_binary_cid(bytes: &mut &[u8]) -> Option<BinaryCid> {
+    BinaryCid::read_bytes(bytes).ok()
 }
 
 // Custom serialization for Cid

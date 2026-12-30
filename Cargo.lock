@@ -267,6 +267,7 @@ dependencies = [
 name = "aleph-cid"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "bs58",
  "cid",
  "multihash",
