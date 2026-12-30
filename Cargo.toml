@@ -34,6 +34,7 @@ murmur3 = { version = "0.5" }
 async-trait = { version = "0.1" }
 anyhow = { version = "1.0.100" }
 async-stream = { version = "0.3" }
+blake3 = { version = "1" }
 bs58 = { version = "0.5" }
 bytes = { version = "1" }
 assert_matches = { version = "1.5.0" }

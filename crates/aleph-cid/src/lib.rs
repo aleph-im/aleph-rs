@@ -13,18 +13,27 @@
 //!   `ipfs add -r` (plain directories and HAMT shards), with a block sink for
 //!   streaming the DAG into a CAR file. The files come from disk, or from
 //!   roots that are already known.
-//! - [`car`]: CARv1 framing: header/block writers and a strict root reader.
+//! - [`dag_pb`], [`unixfs`] and [`hamt`]: reading the blocks of files and
+//!   folders, sharded ones included, strictly enough for bytes sent by
+//!   strangers. [`verify::verify_block`] checks a block against its CID.
+//! - [`car`]: CARv1 framing: header/block writers, a strict root reader, and
+//!   readers of whole files ([`car::CarReader`], [`car::CarDecoder`]).
 //!
 //! It deliberately contains no networking, signing, or async code, and no
 //! Aleph message types, so that it can be reused as-is from FFI bindings
 //! (e.g. a Python wheel). Golden CIDs in `tests/folder_hash.rs` are
-//! regenerated against real kubo via `tests/regen-folder-hash-goldens.sh`.
+//! regenerated against real kubo via `tests/regen-folder-hash-goldens.sh`, the
+//! blocks and CARs of `tests/read.rs` via `tests/regen-read-vectors.sh`.
 
 pub mod car;
 pub mod cid;
+pub mod dag_pb;
 pub mod folder_hash;
+pub mod hamt;
 mod proto;
+pub mod unixfs;
 pub mod verify;
+mod wire;
 
 use std::path::{Path, PathBuf};
 
